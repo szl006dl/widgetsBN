@@ -20,6 +20,7 @@ final class AppStore {
     private let streamClient = BinanceFuturesStreamClient()
     private let exchangeInfoClient: BinanceFuturesExchangeInfoClient
     private let cryptoIconStore: CryptoIconStore
+    private let priceAlertPushService = PriceAlertPushService()
     private var pendingPriceEvents: [String: BinancePriceEvent] = [:]
     private var publishLoopTask: Task<Void, Never>?
 
@@ -207,6 +208,28 @@ final class AppStore {
         extraBarConfiguration.items.first(where: { $0.symbol == symbol })?.customIconPath
     }
 
+    func lowPriceAlertInput(for symbol: String) -> String {
+        guard let item = extraBarConfiguration.items.first(where: { $0.symbol == symbol }) else { return "" }
+        guard let value = item.lowPriceAlert else { return "" }
+        return Self.decimalText(value)
+    }
+
+    func highPriceAlertInput(for symbol: String) -> String {
+        guard let item = extraBarConfiguration.items.first(where: { $0.symbol == symbol }) else { return "" }
+        guard let value = item.highPriceAlert else { return "" }
+        return Self.decimalText(value)
+    }
+
+    @discardableResult
+    func updateLowPriceAlert(for symbol: String, thresholdText: String) -> Bool {
+        updatePriceAlert(for: symbol, thresholdText: thresholdText, type: .low)
+    }
+
+    @discardableResult
+    func updateHighPriceAlert(for symbol: String, thresholdText: String) -> Bool {
+        updatePriceAlert(for: symbol, thresholdText: thresholdText, type: .high)
+    }
+
     func refreshSymbolCatalog() {
         guard !isLoadingSymbolCatalog else { return }
 
@@ -275,6 +298,8 @@ final class AppStore {
                 eventTime: event.eventTime
             )
 
+            evaluatePriceAlertsIfNeeded(for: ticker)
+
             if nextTickers[event.symbol] != ticker {
                 nextTickers[event.symbol] = ticker
                 hasChanges = true
@@ -299,6 +324,82 @@ final class AppStore {
     private func sortTrackedItems() {
         extraBarConfiguration.items.sort { lhs, rhs in
             lhs.symbol.localizedStandardCompare(rhs.symbol) == .orderedAscending
+        }
+    }
+
+    @discardableResult
+    private func updatePriceAlert(
+        for symbol: String,
+        thresholdText: String,
+        type: PriceAlertType
+    ) -> Bool {
+        guard let index = extraBarConfiguration.items.firstIndex(where: { $0.symbol == symbol }) else { return false }
+
+        let trimmed = thresholdText.trimmingCharacters(in: .whitespacesAndNewlines)
+        var item = extraBarConfiguration.items[index]
+        let previous = item
+
+        if trimmed.isEmpty {
+            switch type {
+            case .low:
+                item.lowPriceAlert = nil
+                item.lowPriceAlertTriggered = false
+            case .high:
+                item.highPriceAlert = nil
+                item.highPriceAlertTriggered = false
+            }
+        } else {
+            guard let value = Self.parseDecimalInput(trimmed), value > 0 else { return false }
+
+            switch type {
+            case .low:
+                item.lowPriceAlert = value
+                item.lowPriceAlertTriggered = false
+            case .high:
+                item.highPriceAlert = value
+                item.highPriceAlertTriggered = false
+            }
+        }
+
+        guard item != previous else { return true }
+        extraBarConfiguration.items[index] = item
+        return true
+    }
+
+    private func evaluatePriceAlertsIfNeeded(for ticker: FuturesTicker) {
+        guard let index = extraBarConfiguration.items.firstIndex(where: { $0.symbol == ticker.symbol }) else { return }
+
+        var item = extraBarConfiguration.items[index]
+        var changed = false
+
+        if
+            let threshold = item.lowPriceAlert,
+            !item.lowPriceAlertTriggered,
+            ticker.price < threshold
+        {
+            item.lowPriceAlertTriggered = true
+            changed = true
+            sendPriceAlertPush(symbol: item.symbol, currentPrice: ticker.priceText)
+        }
+
+        if
+            let threshold = item.highPriceAlert,
+            !item.highPriceAlertTriggered,
+            ticker.price > threshold
+        {
+            item.highPriceAlertTriggered = true
+            changed = true
+            sendPriceAlertPush(symbol: item.symbol, currentPrice: ticker.priceText)
+        }
+
+        if changed {
+            extraBarConfiguration.items[index] = item
+        }
+    }
+
+    private func sendPriceAlertPush(symbol: String, currentPrice: String) {
+        Task {
+            await priceAlertPushService.send(symbol: symbol, currentPrice: currentPrice)
         }
     }
 
@@ -352,6 +453,20 @@ final class AppStore {
         "XLMUSDT",
         "XRPUSDT"
     ]
+
+    private static func parseDecimalInput(_ text: String) -> Decimal? {
+        let normalized = text.replacingOccurrences(of: ",", with: ".")
+        return Decimal(string: normalized, locale: Locale(identifier: "en_US_POSIX"))
+    }
+
+    private static func decimalText(_ value: Decimal) -> String {
+        NSDecimalNumber(decimal: value).stringValue
+    }
+}
+
+private enum PriceAlertType {
+    case low
+    case high
 }
 
 private enum PriceFormatter {

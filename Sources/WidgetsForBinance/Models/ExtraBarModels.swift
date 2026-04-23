@@ -116,13 +116,21 @@ struct ExtraBarItem: Identifiable, Hashable, Codable, Defaults.Serializable {
     var isEnabled: Bool
     var decimalPlaces: Int
     var customIconPath: String?
+    var lowPriceAlert: Decimal?
+    var highPriceAlert: Decimal?
+    var lowPriceAlertTriggered: Bool
+    var highPriceAlertTriggered: Bool
 
     init(
         symbol: String,
         alias: String? = nil,
         isEnabled: Bool = true,
         decimalPlaces: Int = 4,
-        customIconPath: String? = nil
+        customIconPath: String? = nil,
+        lowPriceAlert: Decimal? = nil,
+        highPriceAlert: Decimal? = nil,
+        lowPriceAlertTriggered: Bool = false,
+        highPriceAlertTriggered: Bool = false
     ) {
         let normalized = symbol.uppercased()
         self.id = normalized
@@ -131,6 +139,39 @@ struct ExtraBarItem: Identifiable, Hashable, Codable, Defaults.Serializable {
         self.isEnabled = isEnabled
         self.decimalPlaces = decimalPlaces
         self.customIconPath = customIconPath
+        self.lowPriceAlert = lowPriceAlert
+        self.highPriceAlert = highPriceAlert
+        self.lowPriceAlertTriggered = lowPriceAlertTriggered
+        self.highPriceAlertTriggered = highPriceAlertTriggered
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case symbol
+        case alias
+        case isEnabled
+        case decimalPlaces
+        case customIconPath
+        case lowPriceAlert
+        case highPriceAlert
+        case lowPriceAlertTriggered
+        case highPriceAlertTriggered
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let decodedSymbol = try container.decode(String.self, forKey: .symbol).uppercased()
+
+        id = (try? container.decode(String.self, forKey: .id)) ?? decodedSymbol
+        symbol = decodedSymbol
+        alias = (try? container.decode(String.self, forKey: .alias)) ?? decodedSymbol
+        isEnabled = (try? container.decode(Bool.self, forKey: .isEnabled)) ?? true
+        decimalPlaces = (try? container.decode(Int.self, forKey: .decimalPlaces)) ?? 4
+        customIconPath = try container.decodeIfPresent(String.self, forKey: .customIconPath)
+        lowPriceAlert = try container.decodeIfPresent(Decimal.self, forKey: .lowPriceAlert)
+        highPriceAlert = try container.decodeIfPresent(Decimal.self, forKey: .highPriceAlert)
+        lowPriceAlertTriggered = (try? container.decode(Bool.self, forKey: .lowPriceAlertTriggered)) ?? false
+        highPriceAlertTriggered = (try? container.decode(Bool.self, forKey: .highPriceAlertTriggered)) ?? false
     }
 }
 

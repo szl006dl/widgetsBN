@@ -1,8 +1,11 @@
+import Foundation
 import SwiftUI
 
 struct ExtraBarScreen: View {
     @Bindable var store: AppStore
     @State private var selectedSymbol = ""
+    @State private var lowAlertDrafts: [String: String] = [:]
+    @State private var highAlertDrafts: [String: String] = [:]
 
     var body: some View {
         VStack(alignment: .leading, spacing: 24) {
@@ -277,70 +280,135 @@ struct ExtraBarScreen: View {
     private var trackedSymbols: some View {
         VStack(alignment: .leading, spacing: 16) {
             sectionTitle("Tracked Contracts")
+            Text("价格警报默认仅触发一次。触发后如需再次提醒，重新保存阈值即可重新布防。")
+                .font(.footnote)
+                .foregroundStyle(.white.opacity(0.65))
 
             ForEach(store.sortedTrackedItems) { item in
-                HStack {
-                    HStack(spacing: 12) {
-                        CryptoIconView(symbol: item.symbol, size: 28, customIconPath: item.customIconPath)
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack {
+                        HStack(spacing: 12) {
+                            CryptoIconView(symbol: item.symbol, size: 28, customIconPath: item.customIconPath)
 
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(item.symbol)
-                                .font(.headline)
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(item.symbol)
+                                    .font(.headline)
+                                    .foregroundStyle(.white)
+                                Text("Price decimals: \(item.decimalPlaces)")
+                                    .font(.caption)
+                                    .foregroundStyle(.white.opacity(0.55))
+                                Text(item.customIconPath == nil ? "Using default icon" : "Using uploaded icon")
+                                    .font(.caption2)
+                                    .foregroundStyle(.white.opacity(0.45))
+                            }
+                        }
+
+                        Spacer()
+
+                        if let ticker = store.tickers[item.symbol] {
+                            Text(ticker.priceText)
+                                .monospacedDigit()
                                 .foregroundStyle(.white)
-                            Text("Price decimals: \(item.decimalPlaces)")
-                                .font(.caption)
-                                .foregroundStyle(.white.opacity(0.55))
-                            Text(item.customIconPath == nil ? "Using default icon" : "Using uploaded icon")
-                                .font(.caption2)
-                                .foregroundStyle(.white.opacity(0.45))
+                        } else {
+                            Text("Waiting for stream...")
+                                .foregroundStyle(.secondary)
                         }
-                    }
 
-                    Spacer()
+                        Toggle("", isOn: Binding(
+                            get: { item.isEnabled },
+                            set: { _ in store.toggleSymbol(item.symbol) }
+                        ))
+                        .labelsHidden()
 
-                    if let ticker = store.tickers[item.symbol] {
-                        Text(ticker.priceText)
-                            .monospacedDigit()
-                            .foregroundStyle(.white)
-                    } else {
-                        Text("Waiting for stream...")
-                            .foregroundStyle(.secondary)
-                    }
-
-                    Toggle("", isOn: Binding(
-                        get: { item.isEnabled },
-                        set: { _ in store.toggleSymbol(item.symbol) }
-                    ))
-                    .labelsHidden()
-
-                    Picker("Decimals", selection: Binding(
-                        get: { item.decimalPlaces },
-                        set: { store.updateDecimalPlaces(for: item.symbol, to: $0) }
-                    )) {
-                        ForEach(store.decimalPlaceOptions, id: \.self) { value in
-                            Text("\(value)").tag(value)
+                        Picker("Decimals", selection: Binding(
+                            get: { item.decimalPlaces },
+                            set: { store.updateDecimalPlaces(for: item.symbol, to: $0) }
+                        )) {
+                            ForEach(store.decimalPlaceOptions, id: \.self) { value in
+                                Text("\(value)").tag(value)
+                            }
                         }
-                    }
-                    .pickerStyle(.menu)
+                        .pickerStyle(.menu)
 
-                    Button("Upload Icon") {
-                        store.assignCustomIcon(for: item.symbol)
-                    }
-                    .buttonStyle(.bordered)
+                        Button("Upload Icon") {
+                            store.assignCustomIcon(for: item.symbol)
+                        }
+                        .buttonStyle(.bordered)
 
-                    if item.customIconPath != nil {
-                        Button("Remove Icon") {
-                            store.removeCustomIcon(for: item.symbol)
+                        if item.customIconPath != nil {
+                            Button("Remove Icon") {
+                                store.removeCustomIcon(for: item.symbol)
+                            }
+                            .buttonStyle(.bordered)
+                        }
+
+                        Button(role: .destructive) {
+                            store.removeSymbol(item.symbol)
+                        } label: {
+                            Label("Remove", systemImage: "trash")
                         }
                         .buttonStyle(.bordered)
                     }
 
-                    Button(role: .destructive) {
-                        store.removeSymbol(item.symbol)
-                    } label: {
-                        Label("Remove", systemImage: "trash")
+                    HStack(alignment: .top, spacing: 12) {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("低于阈值提醒")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.white.opacity(0.85))
+
+                            HStack(spacing: 8) {
+                                TextField(
+                                    "例如 65000",
+                                    text: lowAlertDraftBinding(for: item.symbol)
+                                )
+                                .textFieldStyle(.roundedBorder)
+                                .frame(width: 150)
+
+                                Button("保存") {
+                                    saveLowAlert(for: item.symbol)
+                                }
+                                .buttonStyle(.borderedProminent)
+
+                                Button("清除") {
+                                    clearLowAlert(for: item.symbol)
+                                }
+                                .buttonStyle(.bordered)
+                            }
+
+                            Text(lowAlertStatus(for: item))
+                                .font(.caption2)
+                                .foregroundStyle(item.lowPriceAlertTriggered ? .orange.opacity(0.95) : .white.opacity(0.55))
+                        }
+
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("高于阈值提醒")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.white.opacity(0.85))
+
+                            HStack(spacing: 8) {
+                                TextField(
+                                    "例如 72000",
+                                    text: highAlertDraftBinding(for: item.symbol)
+                                )
+                                .textFieldStyle(.roundedBorder)
+                                .frame(width: 150)
+
+                                Button("保存") {
+                                    saveHighAlert(for: item.symbol)
+                                }
+                                .buttonStyle(.borderedProminent)
+
+                                Button("清除") {
+                                    clearHighAlert(for: item.symbol)
+                                }
+                                .buttonStyle(.bordered)
+                            }
+
+                            Text(highAlertStatus(for: item))
+                                .font(.caption2)
+                                .foregroundStyle(item.highPriceAlertTriggered ? .orange.opacity(0.95) : .white.opacity(0.55))
+                        }
                     }
-                    .buttonStyle(.bordered)
                 }
                 .padding(.vertical, 6)
             }
@@ -479,6 +547,60 @@ struct ExtraBarScreen: View {
             .pickerStyle(.segmented)
             .frame(maxWidth: 560)
         }
+    }
+
+    private func lowAlertDraftBinding(for symbol: String) -> Binding<String> {
+        Binding(
+            get: { lowAlertDrafts[symbol] ?? store.lowPriceAlertInput(for: symbol) },
+            set: { lowAlertDrafts[symbol] = $0 }
+        )
+    }
+
+    private func highAlertDraftBinding(for symbol: String) -> Binding<String> {
+        Binding(
+            get: { highAlertDrafts[symbol] ?? store.highPriceAlertInput(for: symbol) },
+            set: { highAlertDrafts[symbol] = $0 }
+        )
+    }
+
+    private func saveLowAlert(for symbol: String) {
+        let value = lowAlertDrafts[symbol] ?? store.lowPriceAlertInput(for: symbol)
+        guard store.updateLowPriceAlert(for: symbol, thresholdText: value) else { return }
+        lowAlertDrafts[symbol] = store.lowPriceAlertInput(for: symbol)
+    }
+
+    private func saveHighAlert(for symbol: String) {
+        let value = highAlertDrafts[symbol] ?? store.highPriceAlertInput(for: symbol)
+        guard store.updateHighPriceAlert(for: symbol, thresholdText: value) else { return }
+        highAlertDrafts[symbol] = store.highPriceAlertInput(for: symbol)
+    }
+
+    private func clearLowAlert(for symbol: String) {
+        guard store.updateLowPriceAlert(for: symbol, thresholdText: "") else { return }
+        lowAlertDrafts[symbol] = ""
+    }
+
+    private func clearHighAlert(for symbol: String) {
+        guard store.updateHighPriceAlert(for: symbol, thresholdText: "") else { return }
+        highAlertDrafts[symbol] = ""
+    }
+
+    private func lowAlertStatus(for item: ExtraBarItem) -> String {
+        guard let threshold = item.lowPriceAlert else { return "未设置低于阈值提醒" }
+        let thresholdText = NSDecimalNumber(decimal: threshold).stringValue
+        if item.lowPriceAlertTriggered {
+            return "低于 \(thresholdText) 已触发（一次性）"
+        }
+        return "低于 \(thresholdText) 待触发（一次性）"
+    }
+
+    private func highAlertStatus(for item: ExtraBarItem) -> String {
+        guard let threshold = item.highPriceAlert else { return "未设置高于阈值提醒" }
+        let thresholdText = NSDecimalNumber(decimal: threshold).stringValue
+        if item.highPriceAlertTriggered {
+            return "高于 \(thresholdText) 已触发（一次性）"
+        }
+        return "高于 \(thresholdText) 待触发（一次性）"
     }
 
     private var statusColor: Color {
