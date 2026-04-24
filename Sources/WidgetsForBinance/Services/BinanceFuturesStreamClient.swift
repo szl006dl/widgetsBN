@@ -8,6 +8,7 @@ struct BinancePriceEvent: Sendable {
 
 actor BinanceFuturesStreamClient {
     private let reconnectPolicy: BinanceStreamReconnectPolicy
+    private let healthPolicy: BinanceStreamHealthPolicy
     private var websocketTask: URLSessionWebSocketTask?
     private var urlSession: URLSession?
     private var desiredSymbols: [String] = []
@@ -15,12 +16,19 @@ actor BinanceFuturesStreamClient {
     private var onStateChange: (@Sendable (ExtraBarConnectionState) -> Void)?
     private var reconnectTask: Task<Void, Never>?
     private var receiveTask: Task<Void, Never>?
+    private var watchdogTask: Task<Void, Never>?
     private var reconnectAttempt = 0
     private var connectionID = UUID()
     private var hasReportedLive = false
+    private var connectionOpenedAt: Date?
+    private var lastMessageAt: Date?
 
-    init(reconnectPolicy: BinanceStreamReconnectPolicy = .default) {
+    init(
+        reconnectPolicy: BinanceStreamReconnectPolicy = .default,
+        healthPolicy: BinanceStreamHealthPolicy = .default
+    ) {
         self.reconnectPolicy = reconnectPolicy
+        self.healthPolicy = healthPolicy
     }
 
     func connect(
@@ -73,7 +81,7 @@ actor BinanceFuturesStreamClient {
             .map { "\($0)@markPrice@1s" }
             .joined(separator: "/")
 
-        guard let url = URL(string: "wss://fstream.binance.com/stream?streams=\(streamPath)") else {
+        guard let url = URL(string: "wss://fstream.binance.com/market/stream?streams=\(streamPath)") else {
             onStateChange?(.failed("WebSocket URL 无效，当前无法建立连接。"))
             return
         }
@@ -85,6 +93,8 @@ actor BinanceFuturesStreamClient {
         websocketTask = task
         connectionID = currentConnectionID
         hasReportedLive = false
+        connectionOpenedAt = Date()
+        lastMessageAt = nil
 
         onStateChange?(.connecting)
         task.resume()
@@ -92,6 +102,9 @@ actor BinanceFuturesStreamClient {
         let capturedID = currentConnectionID
         receiveTask = Task { [weak self] in
             await self?.receiveLoop(connectionID: capturedID)
+        }
+        watchdogTask = Task { [weak self] in
+            await self?.watchConnection(connectionID: capturedID)
         }
     }
 
@@ -102,8 +115,8 @@ actor BinanceFuturesStreamClient {
             do {
                 let message = try await wsTask.receive()
                 guard self.connectionID == connectionID else { return }
+                recordIncomingMessage()
                 if let event = Self.decodeEvent(from: message) {
-                    markConnectionHealthy()
                     reportLiveIfNeeded()
                     onEvent?(event)
                 }
@@ -115,13 +128,35 @@ actor BinanceFuturesStreamClient {
         }
     }
 
-    private func handleFailure() {
+    private func watchConnection(connectionID: UUID) async {
+        while !Task.isCancelled && self.connectionID == connectionID {
+            do {
+                try await Task.sleep(for: .seconds(healthPolicy.checkInterval))
+            } catch {
+                return
+            }
+
+            guard !Task.isCancelled, self.connectionID == connectionID else { return }
+
+            if hasTimedOutConnecting() {
+                handleFailure(reason: .timedOutConnecting)
+                return
+            }
+
+            if hasStalledReceivingMessages() {
+                handleFailure(reason: .streamStalled)
+                return
+            }
+        }
+    }
+
+    private func handleFailure(reason: BinanceStreamFailureReason = .transportError) {
         guard !desiredSymbols.isEmpty else { return }
 
         tearDownCurrentConnection()
         let delay = reconnectPolicy.delay(forAttempt: reconnectAttempt)
         reconnectAttempt += 1
-        onStateChange?(.failed(Self.humanReadableConnectionError(retryDelay: delay)))
+        onStateChange?(.failed(Self.humanReadableConnectionError(for: reason, retryDelay: delay)))
         scheduleReconnect(after: delay)
     }
 
@@ -144,14 +179,19 @@ actor BinanceFuturesStreamClient {
         connectionID = UUID()
         receiveTask?.cancel()
         receiveTask = nil
+        watchdogTask?.cancel()
+        watchdogTask = nil
         websocketTask?.cancel(with: .goingAway, reason: nil)
         websocketTask = nil
         urlSession?.invalidateAndCancel()
         urlSession = nil
+        connectionOpenedAt = nil
+        lastMessageAt = nil
     }
 
-    private func markConnectionHealthy() {
+    private func recordIncomingMessage() {
         reconnectAttempt = 0
+        lastMessageAt = Date()
     }
 
     private func reportLiveIfNeeded() {
@@ -160,13 +200,32 @@ actor BinanceFuturesStreamClient {
         onStateChange?(.live)
     }
 
-    private static func humanReadableConnectionError() -> String {
+    private func hasTimedOutConnecting() -> Bool {
+        guard !hasReportedLive, let openedAt = connectionOpenedAt else { return false }
+        return Date().timeIntervalSince(openedAt) >= healthPolicy.connectionTimeout
+    }
+
+    private func hasStalledReceivingMessages() -> Bool {
+        guard hasReportedLive, let lastMessageAt else { return false }
+        return Date().timeIntervalSince(lastMessageAt) >= healthPolicy.messageInactivityTimeout
+    }
+
+    private static func humanReadableConnectionErrorBase() -> String {
         "与 Binance 的安全连接失败。最常见原因是 VPN、代理、抓包工具或系统网络过滤拦截了 TLS 连接。请先关闭相关代理后再试。"
     }
 
-    private static func humanReadableConnectionError(retryDelay: TimeInterval) -> String {
+    private static func humanReadableConnectionError(for reason: BinanceStreamFailureReason, retryDelay: TimeInterval) -> String {
         let delayText = retryDelay < 1 ? "稍后" : "\(Int(retryDelay.rounded())) 秒后"
-        return "\(humanReadableConnectionError()) 系统会在 \(delayText) 自动重连。"
+        let prefix: String
+        switch reason {
+        case .transportError:
+            prefix = humanReadableConnectionErrorBase()
+        case .timedOutConnecting:
+            prefix = "连接 Binance 实时价格流超时。网络当前可能不稳定，或 WebSocket 握手已卡住。"
+        case .streamStalled:
+            prefix = "与 Binance 的实时价格流已长时间没有新消息，连接可能已经卡住。"
+        }
+        return "\(prefix) 系统会在 \(delayText) 自动重连。"
     }
 
     private static func decodeEvent(from message: URLSessionWebSocketTask.Message) -> BinancePriceEvent? {
@@ -208,6 +267,24 @@ struct BinanceStreamReconnectPolicy: Sendable {
         let delay = initialDelay * pow(multiplier, Double(attempt))
         return min(delay, maximumDelay)
     }
+}
+
+struct BinanceStreamHealthPolicy: Sendable {
+    let connectionTimeout: TimeInterval
+    let messageInactivityTimeout: TimeInterval
+    let checkInterval: TimeInterval
+
+    static let `default` = BinanceStreamHealthPolicy(
+        connectionTimeout: 10,
+        messageInactivityTimeout: 15,
+        checkInterval: 1
+    )
+}
+
+private enum BinanceStreamFailureReason: Sendable {
+    case transportError
+    case timedOutConnecting
+    case streamStalled
 }
 
 private struct CombinedMarkPriceEvent: Decodable {
